@@ -51,6 +51,8 @@ anonymous_read() {
 
 while read -r url; do
   [[ -n "$url" ]] || continue
+  # A remote on this machine (e.g., a bare repo used as a backup) is not public.
+  case "$url" in /* | ./* | ../* | file://*) continue ;; esac
   https="$(to_https "$url")"
   if [[ -z "$https" ]]; then
     echo "MEETING_DIR $dir is in a git repo with remote ${url//[^@]*@/...@}. Can't check that" \
