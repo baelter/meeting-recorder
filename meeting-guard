@@ -1,8 +1,8 @@
 #!/usr/bin/env bash
 # Exits 1 when DIR could make meeting notes or transcripts public: DIR is in this tool's own clone,
-# or in a git repo with a remote that is not a private GitHub repo.
-# GitHub visibility comes from the unauthenticated API: 404 means private (or missing).
-# Set MEETING_REMOTE_OK=1 to allow a non-GitHub remote that you know is private.
+# or in a git repo with a remote that anyone can read.
+# A remote is private when an anonymous `git ls-remote` over HTTPS asks for a username. That works
+# on any host (e.g., GitHub, GitLab, Bitbucket). Any other failure (e.g., offline) also refuses.
 # Usage: meeting-guard DIR
 set -euo pipefail
 (( $# == 1 )) || { echo "usage: meeting-guard DIR" >&2; exit 2; }
@@ -13,19 +13,16 @@ case "$dir/" in "$HERE"/*) echo "MEETING_DIR $dir is inside the meeting-recorder
 top="$(git -C "$dir" rev-parse --show-toplevel 2>/dev/null)" || exit 0
 for remote in $(git -C "$top" remote); do
   url="$(git -C "$top" remote get-url "$remote")"
-  repo=""
-  if [[ "$url" =~ ^(https://|git@|ssh://git@)github\.com[:/]([^/]+/[^/]+)$ ]]; then
-    repo="${BASH_REMATCH[2]%/}"; repo="${repo%.git}"
-  fi
-  if [[ -z "$repo" ]]; then
-    [[ "${MEETING_REMOTE_OK:-}" == 1 ]] && continue
-    echo "MEETING_DIR $dir is in a git repo with remote $url. Can't check that it's private" \
-      "(set MEETING_REMOTE_OK=1 if it is)" >&2
+  # git@host:owner/repo and ssh://git@host/owner/repo become https://host/owner/repo.
+  https="$(sed -E 's#^ssh://([^@/]+@)?([^/:]+)(:[0-9]+)?/#https://\2/#; s#^[^@/:]+@([^/:]+):#https://\1/#' <<<"$url")"
+  if [[ "$https" != https://* ]]; then
+    echo "MEETING_DIR $dir is in a git repo with remote $url. Can't check that it's private" >&2
     exit 1
   fi
-  code="$(curl -s -o /dev/null -w '%{http_code}' --max-time 10 "https://api.github.com/repos/$repo")" || true
-  [[ "$code" == 404 ]] && continue
-  if [[ "$code" == 200 ]]; then echo "MEETING_DIR $dir is in the public repo $repo" >&2
-  else echo "MEETING_DIR $dir is in $repo. Can't check that it's private (GitHub API: ${code:-no answer})" >&2; fi
+  err="$(GIT_TERMINAL_PROMPT=0 GIT_ASKPASS=/bin/false timeout 20 \
+    git -c credential.helper= -c core.askPass=/bin/false ls-remote -q "$https" HEAD 2>&1 >/dev/null)" && {
+    echo "MEETING_DIR $dir is in $https, which anyone can read" >&2; exit 1; }
+  grep -q "could not read Username" <<<"$err" && continue
+  echo "MEETING_DIR $dir is in $https. Can't check that it's private: $(tail -n1 <<<"$err")" >&2
   exit 1
 done

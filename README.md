@@ -17,7 +17,7 @@ Transcripts and notes hold what people said in private meetings. Never make them
 - The audio stays on your machine. `meeting-process` deletes it after transcription.
 - The transcript goes to Claude for the summary. Nothing else leaves your machine.
 - Raw transcripts stay in `$MEETING_DIR/raw/` for 30 days. Then `meeting-process` deletes them.
-- `meeting-guard` runs before each recording and before each summary. It refuses a `MEETING_DIR` in this clone, or in a git repo with a public GitHub remote. It also refuses a GitHub repo it can't check, and a remote that isn't on GitHub. Set `MEETING_REMOTE_OK=1` for a non-GitHub remote that you know is private.
+- `meeting-guard` runs before each recording and before each summary. It refuses a `MEETING_DIR` in this clone, or in a git repo with a remote that anyone can read. A private remote on any host is fine. The guard checks the remote with an anonymous `git ls-remote`. When it can't check the remote (e.g., you're offline), it refuses.
 - The `.gitignore` of this repo allows only the tool's own files.
 
 ## Commands
