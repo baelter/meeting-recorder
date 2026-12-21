@@ -12,6 +12,9 @@ SILENCE_STOP="${MEETING_SILENCE_STOP:-180}"   # stop after this many seconds of 
 SILENCE_DB="${MEETING_SILENCE_DB:--42}"   # 1-second RMS (dBFS) below this counts as silence; quiet room ~ -51
 mkdir -p "$RAW" "$STATE"
 
+# One start or stop at a time. Children close fd 9, so a recording doesn't hold the lock.
+lock() { exec 9>"$STATE/lock"; flock "$@" 9; }
+
 is_recording() { [[ -f "$STATE/pid" ]] && kill -0 "$(cat "$STATE/pid")" 2>/dev/null; }
 
 start() {
@@ -20,7 +23,7 @@ start() {
   if ! why="$("$HERE/meeting-guard" "$RAW" 2>&1)"; then
     notify-send -u critical -a "Meeting" "Not recording" "$why"; echo "$why" >&2; return 1
   fi
-  local file; file="$RAW/$(date +%Y-%m-%d-%H%M).opus"
+  local file; file="$RAW/$(date +%Y-%m-%d-%H%M%S).opus"
   local mic mon
   mic="$(pactl get-default-source)"
   mon="$(pactl get-default-sink).monitor"
@@ -32,9 +35,15 @@ start() {
   ffmpeg -hide_banner -loglevel error \
     -f pulse -i "$mic" -f pulse -i "$mon" \
     -filter_complex "[0:a]${mono}[m];[1:a]${mono}[c];[m][c]amerge=inputs=2,asplit[a][s];[s]pan=mono|c0=c0+c1,$rms,anullsink" \
-    -map "[a]" -ar 16000 -c:a libopus -b:a 32k "$file" </dev/null >/dev/null 2>"$STATE/ffmpeg.log" &
-  echo $! > "$STATE/pid"; echo "$file" > "$STATE/file"; date +%s > "$STATE/started"
-  (( SILENCE_STOP > 0 )) && setsid -f "$0" _watch "$(cat "$STATE/pid")" >/dev/null 2>&1
+    -map "[a]" -ar 16000 -c:a libopus -b:a 32k "$file" </dev/null >/dev/null 2>"$STATE/ffmpeg.log" 9>&- &
+  local pid=$!
+  sleep 0.5
+  if ! kill -0 "$pid" 2>/dev/null; then
+    notify-send -u critical -a "Meeting" "Not recording" "ffmpeg stopped: $(tail -n1 "$STATE/ffmpeg.log")"
+    return 1
+  fi
+  echo "$pid" > "$STATE/pid"; echo "$file" > "$STATE/file"; date +%s > "$STATE/started"
+  (( SILENCE_STOP > 0 )) && setsid -f "$0" _watch "$pid" >/dev/null 2>&1 9>&-
   [[ -n "$label" ]] && echo "$label" > "${file%.*}.meta"
   if [[ "$auto" == "--auto" ]]; then touch "$STATE/auto"; else rm -f "$STATE/auto"; fi
   notify-send -a "Meeting" "⏺ Recording${label:+: $label}" "Run meeting-record stop to end it. Tell participants you're recording."
@@ -47,8 +56,8 @@ stop() {
   rm -f "$STATE/pid" "$STATE/file" "$STATE/started" "$STATE/auto"
   notify-send -a "Meeting" "⏹ Recording stopped" "Transcribing in background…"
   # Idle weight: nice inside the unit can't lower its share against other cgroups (browser, apps).
-  systemd-run --user --quiet --collect --unit="meeting-process-$(date +%s)" \
-    -p CPUWeight=idle -p IOWeight=10 "$HERE/meeting-process" "$file"
+  systemd-run --user --quiet --collect --unit="meeting-process-$(basename "${file%.*}")" \
+    -p CPUWeight=idle -p IOWeight=10 "$HERE/meeting-process" "$file" 9>&-
 }
 
 # Stops the recording once the last SILENCE_STOP one-second RMS readings are all below SILENCE_DB.
@@ -93,9 +102,11 @@ status_json() {
 }
 
 case "${1:-toggle}" in
-  toggle) if is_recording; then stop; else start "${2:-}"; fi ;;
-  start) start "${2:-}" "${3:-}" ;;
-  stop) stop ;;
+  # A second toggle or start during a slow start (meeting-guard checks the network) does nothing.
+  toggle) lock -n || exit 0; if is_recording; then stop; else start "${2:-}"; fi ;;
+  start) lock -n || exit 0; start "${2:-}" "${3:-}" ;;
+  # A second stop waits, then finds nothing to stop.
+  stop) lock -w 60; stop ;;
   status) is_recording ;;
   status-json) status_json ;;
   _watch) watch_silence "$2" ;;
