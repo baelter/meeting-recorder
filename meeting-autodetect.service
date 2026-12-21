@@ -1,0 +1,14 @@
+[Unit]
+Description=Auto-record meetings (Google Meet, Slack huddles, Tuple)
+After=graphical-session.target
+PartOf=graphical-session.target
+
+[Service]
+ExecStart=%h/.local/bin/meeting-autodetect
+Environment=PATH=%h/.local/bin:%h/.local/share/mise/shims:/usr/local/bin:/usr/bin
+Restart=on-failure
+# Restarts kill only the loop, not recordings it started (ffmpeg and the silence watcher are children).
+KillMode=process
+
+[Install]
+WantedBy=graphical-session.target

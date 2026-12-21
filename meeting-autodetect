@@ -1,0 +1,57 @@
+#!/usr/bin/env bash
+# Auto-start/stop meeting-record when a call is detected:
+#   Browser call (Chromium mic in use + Chromium playing audio, or a Meet window), Slack huddle (Slack mic), Tuple (Tuple mic).
+# A browser window that shows a claude.ai tab never starts a browser call (voice chat with Claude).
+# A "Meet - ..." window title only names the call; tab switches hide it, so it never starts or stops one.
+# Only stops recordings it started itself. If you stop one manually mid-call, it won't restart until that call ends.
+set -uo pipefail
+STATE="${XDG_RUNTIME_DIR:-/tmp}/meeting-record"; mkdir -p "$STATE"
+START_AFTER=10   # seconds a call must be active before recording
+STOP_AFTER=60    # seconds with no app holding the mic before stopping (rides out device switches/rejoins)
+active_since=0; idle_since=0; last_call=""
+
+detect() {
+  local mics titles
+  mics="$(pactl list source-outputs 2>/dev/null | grep -E 'application\.(name|process\.binary) = ' | tr '[:upper:]' '[:lower:]')"
+  if grep -q tuple <<<"$mics"; then echo "Tuple"; return; fi
+  if grep -q '"slack"' <<<"$mics"; then echo "Slack huddle"; return; fi
+  if grep -qE 'chromium|chrome' <<<"$mics"; then
+    titles="$(hyprctl clients -j 2>/dev/null | python3 -I -c 'import json,sys;[print(c["title"]) for c in json.load(sys.stdin)]')"
+    local meet; meet="$(grep -m1 -E '^Meet - ' <<<"$titles" | sed -E 's/^Meet - //; s/ - (Chromium|Google Chrome)$//')"
+    if [[ -n "$meet" ]]; then echo "Google Meet: $meet"
+    # claude.ai voice mode uses the mic and plays the reply, so it looks like a web call.
+    elif grep -qE '(^| - )Claude( Code)? - (Chromium|Google Chrome)$' <<<"$titles"; then
+      echo "Browser mic"
+    elif browser_playing; then echo "Browser call"
+    else echo "Browser mic"; fi
+  fi
+}
+
+# A web call plays the other side's audio. Dictation (e.g. claude.ai) only uses the mic.
+browser_playing() {
+  pactl list sink-inputs 2>/dev/null | awk '
+    /^Sink Input/ {live=0} /Corked: no/ {live=1}
+    /application\.(name|process\.binary) = / && live && tolower($0) ~ /chrom/ {found=1}
+    END {exit !found}'
+}
+
+while sleep 3; do
+  call="$(detect)"; now=$(date +%s)
+  [[ "$call" != "$last_call" ]] && echo "call: ${call:-none}"; last_call="$call"
+  if [[ -n "$call" ]]; then
+    idle_since=0; (( active_since == 0 )) && active_since=$now
+    # "Browser mic" never starts a recording, but keeps one going (tab switch hides the Meet title).
+    if [[ "$call" != "Browser mic" ]] && (( now - active_since >= START_AFTER )) &&
+       ! meeting-record status && [[ ! -f "$STATE/suppress" ]]; then
+      if [[ -f "$STATE/seen-call" ]]; then touch "$STATE/suppress"; echo "suppressed: stopped by user"
+      else echo "start: $call"; meeting-record start "$call" --auto; fi
+    fi
+    meeting-record status && touch "$STATE/seen-call"
+  else
+    active_since=0; (( idle_since == 0 )) && idle_since=$now
+    if (( now - idle_since >= STOP_AFTER )); then
+      [[ -f "$STATE/auto" ]] && meeting-record status && echo "stop: call ended" && meeting-record stop
+      rm -f "$STATE/suppress" "$STATE/seen-call"
+    fi
+  fi
+done

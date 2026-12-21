@@ -1,0 +1,100 @@
+#!/usr/bin/env bash
+# Meeting recorder: mic + system audio. Stop triggers transcription + summary.
+# Usage: meeting-record [toggle|start [label] [--auto]|stop|status|status-json]
+set -euo pipefail
+HERE="$(dirname "$(readlink -f "$0")")"
+CONF="${XDG_CONFIG_HOME:-$HOME/.config}/meeting-recorder/env"
+# shellcheck source=/dev/null
+if [[ -f "$CONF" ]]; then set -a; . "$CONF"; set +a; fi
+RAW="${MEETING_DIR:-$HOME/Documents/meetings}/raw"
+STATE="${XDG_RUNTIME_DIR:-/tmp}/meeting-record"
+SILENCE_STOP="${MEETING_SILENCE_STOP:-180}"   # stop after this many seconds of silence (0 = never)
+SILENCE_DB="${MEETING_SILENCE_DB:--42}"   # 1-second RMS (dBFS) below this counts as silence; quiet room ~ -51
+mkdir -p "$RAW" "$STATE"
+
+is_recording() { [[ -f "$STATE/pid" ]] && kill -0 "$(cat "$STATE/pid")" 2>/dev/null; }
+
+start() {
+  is_recording && return 0
+  local label="${1:-}" auto="${2:-}"
+  local file; file="$RAW/$(date +%Y-%m-%d-%H%M).opus"
+  local mic mon
+  mic="$(pactl get-default-source)"
+  mon="$(pactl get-default-sink).monitor"
+  rm -f "$STATE/rms.log"
+  # Stereo: left = mic (you), right = call audio, so diarize.py knows who is local.
+  local mono="aformat=sample_rates=48000:channel_layouts=mono"
+  local rms="asetnsamples=n=48000,astats=metadata=1:reset=1"
+  rms+=",ametadata=print:key=lavfi.astats.Overall.RMS_level:file=$STATE/rms.log:direct=1"
+  ffmpeg -hide_banner -loglevel error \
+    -f pulse -i "$mic" -f pulse -i "$mon" \
+    -filter_complex "[0:a]${mono}[m];[1:a]${mono}[c];[m][c]amerge=inputs=2,asplit[a][s];[s]pan=mono|c0=c0+c1,$rms,anullsink" \
+    -map "[a]" -ar 16000 -c:a libopus -b:a 32k "$file" </dev/null >/dev/null 2>"$STATE/ffmpeg.log" &
+  echo $! > "$STATE/pid"; echo "$file" > "$STATE/file"; date +%s > "$STATE/started"
+  (( SILENCE_STOP > 0 )) && setsid -f "$0" _watch "$(cat "$STATE/pid")" >/dev/null 2>&1
+  [[ -n "$label" ]] && echo "$label" > "${file%.*}.meta"
+  if [[ "$auto" == "--auto" ]]; then touch "$STATE/auto"; else rm -f "$STATE/auto"; fi
+  notify-send -a "Meeting" "⏺ Recording${label:+: $label}" "Run meeting-record stop to end it. Tell participants you're recording."
+}
+
+stop() {
+  is_recording || return 0
+  local pid file; pid="$(cat "$STATE/pid")"; file="$(cat "$STATE/file")"
+  kill -INT "$pid"; while kill -0 "$pid" 2>/dev/null; do sleep 0.2; done
+  rm -f "$STATE/pid" "$STATE/file" "$STATE/started" "$STATE/auto"
+  notify-send -a "Meeting" "⏹ Recording stopped" "Transcribing in background…"
+  # Idle weight: nice inside the unit can't lower its share against other cgroups (browser, apps).
+  systemd-run --user --quiet --collect --unit="meeting-process-$(date +%s)" \
+    -p CPUWeight=idle -p IOWeight=10 "$HERE/meeting-process" "$file"
+}
+
+# Stops the recording once the last SILENCE_STOP one-second RMS readings are all below SILENCE_DB.
+watch_silence() {
+  local pid="$1"
+  while kill -0 "$pid" 2>/dev/null; do
+    sleep 10
+    [[ "$(cat "$STATE/pid" 2>/dev/null)" == "$pid" ]] || return
+    if grep -oE 'RMS_level=[-0-9.inf]+' "$STATE/rms.log" 2>/dev/null | tail -n "$SILENCE_STOP" \
+        | awk -F= -v n="$SILENCE_STOP" -v t="$SILENCE_DB" '{c++; v=($2 ~ /inf/) ? -200 : $2+0; if (v >= t) loud=1} END {exit !(c >= n && !loud)}'; then
+      notify-send -a "Meeting" "⏹ Auto-stopped" "No audio for $((SILENCE_STOP / 60)) min. Processing the recording."
+      "$0" stop
+      return
+    fi
+  done
+}
+
+# Text and tooltip of running meeting-process jobs, from their progress files.
+processing_status() {
+  local f t tip
+  for f in "$STATE"/progress-*; do
+    [[ -f "$f" ]] || continue
+    IFS=$'\t' read -r t tip < "$f" || continue
+    ptext+=" 󰔟 $t"; ptip+="; $tip"
+  done
+}
+
+status_json() {
+  local ptext="" ptip=""
+  processing_status
+  if is_recording; then
+    local s=$(( $(date +%s) - $(cat "$STATE/started" 2>/dev/null || date +%s) ))
+    local t; t="$(printf '%d:%02d' $((s/60)) $((s%60)))"
+    local how="manual"; [[ -f "$STATE/auto" ]] && how="auto"
+    printf '{"text":"󰑊 %s%s","tooltip":"Recording meeting (%s) — click to stop%s","class":"active"}\n' \
+      "$t" "$ptext" "$how" "$ptip"
+  elif [[ -n "$ptext" ]]; then
+    printf '{"text":"%s","tooltip":"%s","class":"processing"}\n' "${ptext# }" "${ptip#; }"
+  else
+    printf '{"text":"󰍬","tooltip":"Start meeting recording","class":"idle"}\n'
+  fi
+}
+
+case "${1:-toggle}" in
+  toggle) if is_recording; then stop; else start "${2:-}"; fi ;;
+  start) start "${2:-}" "${3:-}" ;;
+  stop) stop ;;
+  status) is_recording ;;
+  status-json) status_json ;;
+  _watch) watch_silence "$2" ;;
+  *) echo "usage: meeting-record [toggle|start [label] [--auto]|stop|status|status-json]" >&2; exit 2 ;;
+esac

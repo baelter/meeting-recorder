@@ -1,0 +1,126 @@
+#!/usr/bin/env bash
+# Transcribe a recording, label the speakers, delete the audio, then run the summary command
+# (MEETING_SUMMARIZE, default meeting-summarize).
+set -euo pipefail
+audio="$1"
+HERE="$(dirname "$(readlink -f "$0")")"
+CONF="${XDG_CONFIG_HOME:-$HOME/.config}/meeting-recorder/env"
+# shellcheck source=/dev/null
+if [[ -f "$CONF" ]]; then set -a; . "$CONF"; set +a; fi
+txt="${audio%.*}.txt"
+start="$(basename "${audio%.*}")"   # YYYY-MM-DD-HHMM
+
+# Discard accidental/test recordings.
+dur="$(ffprobe -v error -show_entries format=duration -of csv=p=0 "$audio" 2>/dev/null | cut -d. -f1)"
+if (( ${dur:-0} < ${MEETING_MIN_SECONDS:-120} )); then
+  rm -f "$audio" "${audio%.*}.meta"
+  notify-send -a "Meeting" "Recording discarded" "Only ${dur:-0}s long (minimum ${MEETING_MIN_SECONDS:-120}s)."
+  exit 0
+fi
+
+# Progress goes to a state file that `meeting-record status-json` shows in the bar ("<text>\t<tooltip>").
+PROG="${XDG_RUNTIME_DIR:-/tmp}/meeting-record/progress-$start"
+mkdir -p "$(dirname "$PROG")"
+progress() { printf '%s\t%s\n' "$1" "$2" > "$PROG"; }
+notify() { notify-send -a "Meeting" "$@"; }
+fmt() { printf '%d:%02d' $(( $1 / 60 )) $(( $1 % 60 )); }
+transcript_pos() {
+  local h m s
+  # The last line is often half-written, so read hits EOF without a newline.
+  read -r h m s < <(tail -n1 "$txt" 2>/dev/null \
+    | LC_ALL=C sed -nE 's/^\[([0-9]+):([0-9]+):([0-9]+)\].*/\1 \2 \3/p') || true
+  [[ -n "$s" ]] || return 0
+  echo $(( 10#$h * 3600 + 10#$m * 60 + 10#$s ))
+}
+# One % over both steps, from time estimates: GPU transcription runs ~6x realtime, the summary ~90 s.
+est_t=$(( dur / 6 + 30 )); est_s=90
+ticker() {
+  local title="$1" t0=$SECONDS pos elapsed tip pct
+  while sleep 3; do
+    if [[ "$title" == Summarizing* ]]; then
+      elapsed=$(( est_t + SECONDS - t0 )); tip="$title: $(fmt $(( SECONDS - t0 ))) elapsed"
+    else
+      pos="$(transcript_pos)"; [[ -n "$pos" ]] || continue
+      elapsed=$(( pos * est_t / dur )); tip="$title: $(fmt "$pos") / $(fmt "$dur") of audio"
+    fi
+    pct=$(( elapsed * 100 / (est_t + est_s) )); (( pct > 99 )) && pct=99
+    progress "$pct%" "$tip"
+  done
+}
+tick=""
+start_ticker() { ticker "$1" & tick=$!; }
+stop_ticker() { [[ -z "$tick" ]] || kill "$tick" 2>/dev/null || true; tick=""; }
+trap 'stop_ticker; rm -f "$PROG"' EXIT
+progress "0%" "Preparing $(fmt "$dur") of audio"
+
+# Speaker diarization runs on the CPU while whisper uses the GPU.
+turns="${audio%.*}.turns.json"
+nice -n 10 uv run --quiet "$HERE/diarize.py" turns "$audio" "$turns" 2>"${audio%.*}.diarize.log" &
+diarize_pid=$!
+
+WHISPER_CLI="${WHISPER_CLI:-$HOME/.local/src/whisper.cpp/build/bin/whisper-cli}"
+GGML_MODEL_SV="${GGML_MODEL_SV:-$HOME/.local/share/kb-whisper/kb-whisper-large-q5_0.bin}"
+GGML_MODEL="${GGML_MODEL:-$HOME/.local/share/whisper/ggml-large-v3-turbo-q5_0.bin}"
+
+# Majority vote over 30 s clips at 25/50/75 %, so small talk at the start doesn't decide.
+# The stock model detects: KB-Whisper labels English speech as Swedish (p=1.0).
+detect_lang() {
+  local wav="$1" clip="${audio%.*}.clip.wav" pct votes=""
+  for pct in 25 50 75; do
+    ffmpeg -nostdin -loglevel error -y -ss $(( dur * pct / 100 )) -t 30 -i "$wav" "$clip"
+    votes+="$("$WHISPER_CLI" -m "$GGML_MODEL" -l auto -dl -f "$clip" 2>&1 \
+      | sed -nE 's/.*auto-detected language: ([a-z]+).*/\1/p')"$'\n'
+  done
+  rm -f "$clip"
+  grep . <<<"$votes" | sort | uniq -c | sort -rn | awk 'NR==1 {print $2}'
+}
+
+transcribe() {
+  if [[ -x "$WHISPER_CLI" && -f "$GGML_MODEL" && -f "$GGML_MODEL_SV" ]]; then
+    # GPU (Vulkan, Intel Arc) via whisper.cpp: ~10x realtime, low CPU.
+    local wav="${audio%.*}.wav" lang="${MEETING_LANG:-auto}" model
+    ffmpeg -nostdin -loglevel error -y -i "$audio" -ar 16000 -ac 1 -c:a pcm_s16le "$wav" || return
+    if [[ "$lang" == auto ]]; then
+      progress "0%" "Detecting language"
+      lang="$(detect_lang "$wav")"
+    fi
+    [[ -n "$lang" ]] || { echo "language detection failed" >&2; rm -f "$wav"; return 1; }
+    model="$GGML_MODEL"; [[ "$lang" == sv ]] && model="$GGML_MODEL_SV"
+    echo "language: $lang, model: $model" >&2
+    progress "0%" "Transcribing ($lang)"
+    start_ticker "Transcribing ($lang)"
+    # sed -u flushes each line, so the ticker sees the current position.
+    nice -n 10 "$WHISPER_CLI" -m "$model" -l "$lang" -t 4 -fa -np -f "$wav" \
+      | sed -uE 's/^\[([0-9:]+)\.[0-9]+ --> [^]]*\] */[\1] /' > "$txt"
+    local rc=${PIPESTATUS[0]}; stop_ticker; rm -f "$wav"; return "$rc"
+  fi
+  # Fallback: CPU via faster-whisper.
+  progress "0%" "Transcribing (CPU)"
+  start_ticker "Transcribing (CPU)"
+  nice -n 10 uv run --quiet "$HERE/transcribe.py" "$audio" "$txt"
+  local rc=$?; stop_ticker; return "$rc"
+}
+if ! transcribe 2>"${audio%.*}.log"; then
+  stop_ticker; kill "$diarize_pid" 2>/dev/null || true
+  notify -u critical "Transcription failed" "See ${audio%.*}.log (audio kept)"; exit 1
+fi
+progress "$(( est_t * 100 / (est_t + est_s) ))%" "Identifying speakers"
+if ! wait "$diarize_pid" ||
+   ! uv run --quiet "$HERE/diarize.py" label "$audio" "$txt" "$turns" 2>>"${audio%.*}.diarize.log"; then
+  notify -u critical "Speaker labels failed" "Summarizing without labels. See ${audio%.*}.diarize.log"
+fi
+rm -f "$audio" "$turns"
+start_ticker "Summarizing"
+
+meta="${audio%.*}.meta"; source=""
+[[ -f "$meta" ]] && source="$(cat "$meta")"
+rm -f "$meta"
+summarize="${MEETING_SUMMARIZE:-$HERE/meeting-summarize}"
+log="${audio%.*}.summary.log"
+if out="$("$summarize" "$txt" "$start" "$source" 2>"$log")"; then
+  notify "Meeting notes ready" "$(tail -n1 <<<"$out")"
+else
+  notify -u critical "Summary failed" "$(tail -n1 <<<"$out") Transcript kept at $txt. See $log"
+fi
+# Raw transcripts are kept 30 days, then deleted.
+find "$(dirname "$audio")" -type f -mtime +30 -delete
