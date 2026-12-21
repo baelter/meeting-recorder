@@ -17,6 +17,7 @@ import hashlib
 import json
 import os
 import re
+import shutil
 import subprocess
 import sys
 import tarfile
@@ -52,7 +53,9 @@ THREADS = min(8, os.cpu_count() or 4)
 def download(url_sha, dest):
     url, sha = url_sha
     tmp = dest.with_suffix(dest.suffix + ".part")
-    urllib.request.urlretrieve(url, tmp)
+    # The timeout covers each read, so a stalled download fails instead of blocking meeting-process.
+    with urllib.request.urlopen(url, timeout=60) as r, open(tmp, "wb") as f:
+        shutil.copyfileobj(r, f)
     got = hashlib.sha256(tmp.read_bytes()).hexdigest()
     if got != sha:
         tmp.unlink()
