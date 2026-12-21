@@ -2,7 +2,8 @@
 # Exits 1 when DIR could make meeting notes or transcripts public: DIR is in this tool's own clone,
 # or in a git repo with a remote that anyone can read.
 # A remote is private when an anonymous `git ls-remote` over HTTPS asks for a username. That works
-# on any host (e.g., GitHub, GitLab, Bitbucket). Any other failure (e.g., offline) also refuses.
+# on any host (e.g., GitHub, GitLab, Bitbucket). When the check fails for another reason (e.g.,
+# offline), a remote that was confirmed private in the last 24 hours is still allowed.
 # Usage: meeting-guard DIR
 set -euo pipefail
 (( $# == 1 )) || { echo "usage: meeting-guard DIR" >&2; exit 2; }
@@ -11,6 +12,18 @@ mkdir -p "$1"
 dir="$(realpath "$1")"
 case "$dir/" in "$HERE"/*) echo "MEETING_DIR $dir is inside the meeting-recorder clone" >&2; exit 1 ;; esac
 top="$(git -C "$dir" rev-parse --show-toplevel 2>/dev/null)" || exit 0
+CACHE="${XDG_CACHE_HOME:-$HOME/.cache}/meeting-recorder/private-remotes"
+mkdir -p "$(dirname "$CACHE")"; touch "$CACHE"
+
+# Records URL as confirmed private now ("<epoch>\t<url>" per line).
+remember() {
+  { grep -vF "	$1" "$CACHE" || true; printf '%s\t%s\n' "$(date +%s)" "$1"; } > "$CACHE.tmp"
+  mv "$CACHE.tmp" "$CACHE"
+}
+# True when URL was confirmed private in the last 24 hours.
+recently_private() {
+  awk -F'\t' -v u="$1" -v min="$(( $(date +%s) - 86400 ))" '$2 == u && $1 >= min {f=1} END {exit !f}' "$CACHE"
+}
 for remote in $(git -C "$top" remote); do
   url="$(git -C "$top" remote get-url "$remote")"
   # git@host:owner/repo and ssh://git@host/owner/repo become https://host/owner/repo.
@@ -22,7 +35,9 @@ for remote in $(git -C "$top" remote); do
   err="$(GIT_TERMINAL_PROMPT=0 GIT_ASKPASS=/bin/false timeout 20 \
     git -c credential.helper= -c core.askPass=/bin/false ls-remote -q "$https" HEAD 2>&1 >/dev/null)" && {
     echo "MEETING_DIR $dir is in $https, which anyone can read" >&2; exit 1; }
-  grep -q "could not read Username" <<<"$err" && continue
-  echo "MEETING_DIR $dir is in $https. Can't check that it's private: $(tail -n1 <<<"$err")" >&2
+  if grep -q "could not read Username" <<<"$err"; then remember "$https"; continue; fi
+  recently_private "$https" && continue
+  echo "MEETING_DIR $dir is in $https. Can't check that it's private, and it wasn't confirmed" \
+    "private in the last 24 hours: $(tail -n1 <<<"$err")" >&2
   exit 1
 done
