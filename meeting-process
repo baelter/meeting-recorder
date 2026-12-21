@@ -110,6 +110,10 @@ if ! wait "$diarize_pid" ||
   notify -u critical "Speaker labels failed" "Summarizing without labels. See ${audio%.*}.diarize.log"
 fi
 rm -f "$audio" "$turns"
+notes="$(dirname "$(dirname "$audio")")"
+if ! why="$("$HERE/meeting-guard" "$notes" 2>&1)"; then
+  notify -u critical "Summary skipped" "$why Transcript kept at $txt"; exit 1
+fi
 start_ticker "Summarizing"
 
 meta="${audio%.*}.meta"; source=""

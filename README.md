@@ -10,12 +10,23 @@ Records your meetings on a Linux laptop, transcribes them on your own machine an
 
 Tell participants that you record. In many places that is the law.
 
+## Privacy
+
+Transcripts and notes hold what people said in private meetings. Never make them public.
+
+- The audio stays on your machine. `meeting-process` deletes it after transcription.
+- The transcript goes to Claude for the summary. Nothing else leaves your machine.
+- Raw transcripts stay in `$MEETING_DIR/raw/` for 30 days. Then `meeting-process` deletes them.
+- `meeting-guard` runs before each recording and before each summary. It refuses a `MEETING_DIR` in this clone, or in a git repo with a public GitHub remote. It also refuses a GitHub repo it can't check, and a remote that isn't on GitHub. Set `MEETING_REMOTE_OK=1` for a non-GitHub remote that you know is private.
+- The `.gitignore` of this repo allows only the tool's own files.
+
 ## Commands
 
 - `meeting-record`: toggle. Start records to `$MEETING_DIR/raw/`. Stop runs `meeting-process` in the background.
   Also `start [label] [--auto]`, `stop`, `status` and `status-json` (for a status bar).
 - `meeting-process AUDIO`: transcribes, labels the speakers, deletes the audio, then runs the summary command.
 - `meeting-summarize TRANSCRIPT START [SOURCE]`: the default summary command. `claude -p` writes `$MEETING_DIR/<start>-<slug>.md`. If you connected Google Calendar in Claude, it gets the title and attendees from the event.
+- `meeting-guard DIR`: exits 1 if notes in `DIR` could become public. See [Privacy](#privacy).
 - `meeting-autodetect`: a loop that starts and stops recordings for calls. Run it with `meeting-autodetect.service`.
 
 ## Install
@@ -25,7 +36,7 @@ Needs: `ffmpeg`, `pactl`, `notify-send`, [`uv`](https://docs.astral.sh/uv/), [Cl
 ```sh
 git clone https://github.com/baelter/meeting-recorder ~/src/meeting-recorder
 cd ~/src/meeting-recorder
-ln -sf "$PWD"/meeting-{record,process,summarize,autodetect} ~/.local/bin/
+ln -sf "$PWD"/meeting-{record,process,summarize,guard,autodetect} ~/.local/bin/
 mkdir -p ~/.config/meeting-recorder && cp env.example ~/.config/meeting-recorder/env
 ```
 

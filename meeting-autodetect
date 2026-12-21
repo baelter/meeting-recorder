@@ -44,7 +44,9 @@ while sleep 3; do
     if [[ "$call" != "Browser mic" ]] && (( now - active_since >= START_AFTER )) &&
        ! meeting-record status && [[ ! -f "$STATE/suppress" ]]; then
       if [[ -f "$STATE/seen-call" ]]; then touch "$STATE/suppress"; echo "suppressed: stopped by user"
-      else echo "start: $call"; meeting-record start "$call" --auto; fi
+      else echo "start: $call"
+        # A refused start (meeting-guard) must not retry and notify every 3 s.
+        meeting-record start "$call" --auto || touch "$STATE/suppress"; fi
     fi
     meeting-record status && touch "$STATE/seen-call"
   else

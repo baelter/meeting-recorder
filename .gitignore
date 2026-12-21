@@ -1,2 +1,10 @@
-.ruff_cache/
-__pycache__/
+# Allow only the tool's own files, so no transcript or note in the clone can be committed.
+/*
+!/.gitignore
+!/LICENSE
+!/README.md
+!/env.example
+!/ruff.toml
+!/meeting-*
+!/diarize.py
+!/transcribe.py

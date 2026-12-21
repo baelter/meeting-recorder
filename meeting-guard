@@ -1,0 +1,31 @@
+#!/usr/bin/env bash
+# Exits 1 when DIR could make meeting notes or transcripts public: DIR is in this tool's own clone,
+# or in a git repo with a remote that is not a private GitHub repo.
+# GitHub visibility comes from the unauthenticated API: 404 means private (or missing).
+# Set MEETING_REMOTE_OK=1 to allow a non-GitHub remote that you know is private.
+# Usage: meeting-guard DIR
+set -euo pipefail
+(( $# == 1 )) || { echo "usage: meeting-guard DIR" >&2; exit 2; }
+HERE="$(dirname "$(readlink -f "$0")")"
+mkdir -p "$1"
+dir="$(realpath "$1")"
+case "$dir/" in "$HERE"/*) echo "MEETING_DIR $dir is inside the meeting-recorder clone" >&2; exit 1 ;; esac
+top="$(git -C "$dir" rev-parse --show-toplevel 2>/dev/null)" || exit 0
+for remote in $(git -C "$top" remote); do
+  url="$(git -C "$top" remote get-url "$remote")"
+  repo=""
+  if [[ "$url" =~ ^(https://|git@|ssh://git@)github\.com[:/]([^/]+/[^/]+)$ ]]; then
+    repo="${BASH_REMATCH[2]%/}"; repo="${repo%.git}"
+  fi
+  if [[ -z "$repo" ]]; then
+    [[ "${MEETING_REMOTE_OK:-}" == 1 ]] && continue
+    echo "MEETING_DIR $dir is in a git repo with remote $url. Can't check that it's private" \
+      "(set MEETING_REMOTE_OK=1 if it is)" >&2
+    exit 1
+  fi
+  code="$(curl -s -o /dev/null -w '%{http_code}' --max-time 10 "https://api.github.com/repos/$repo")" || true
+  [[ "$code" == 404 ]] && continue
+  if [[ "$code" == 200 ]]; then echo "MEETING_DIR $dir is in the public repo $repo" >&2
+  else echo "MEETING_DIR $dir is in $repo. Can't check that it's private (GitHub API: ${code:-no answer})" >&2; fi
+  exit 1
+done

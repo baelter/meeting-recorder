@@ -16,7 +16,10 @@ is_recording() { [[ -f "$STATE/pid" ]] && kill -0 "$(cat "$STATE/pid")" 2>/dev/n
 
 start() {
   is_recording && return 0
-  local label="${1:-}" auto="${2:-}"
+  local label="${1:-}" auto="${2:-}" why
+  if ! why="$("$HERE/meeting-guard" "$RAW" 2>&1)"; then
+    notify-send -u critical -a "Meeting" "Not recording" "$why"; echo "$why" >&2; return 1
+  fi
   local file; file="$RAW/$(date +%Y-%m-%d-%H%M).opus"
   local mic mon
   mic="$(pactl get-default-source)"
