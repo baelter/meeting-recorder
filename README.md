@@ -78,7 +78,7 @@ All scripts read `~/.config/meeting-recorder/env`. See [env.example](env.example
 `meeting-process` calls `$MEETING_SUMMARIZE TRANSCRIPT START SOURCE`:
 
 - `TRANSCRIPT`: the speaker-labelled transcript in `$MEETING_DIR/raw/`.
-- `START`: the local start time, `YYYY-MM-DD-HHMM`.
+- `START`: the local start time, `YYYY-MM-DD-HHMMSS`.
 - `SOURCE`: what started the recording, e.g. `Google Meet: Weekly sync`. Empty for a manual start.
 
 Exit 0 when the note is done. The last line on stdout goes into the desktop notification. Stderr goes to `raw/<start>.summary.log`. Copy `meeting-summarize` to start: change the prompt, or write the note to Notion or a git repo instead.

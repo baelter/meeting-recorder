@@ -8,13 +8,19 @@ CONF="${XDG_CONFIG_HOME:-$HOME/.config}/meeting-recorder/env"
 # shellcheck source=/dev/null
 if [[ -f "$CONF" ]]; then set -a; . "$CONF"; set +a; fi
 txt="${audio%.*}.txt"
-start="$(basename "${audio%.*}")"   # YYYY-MM-DD-HHMM
+start="$(basename "${audio%.*}")"   # YYYY-MM-DD-HHMMSS
 
 # Discard accidental/test recordings.
-dur="$(ffprobe -v error -show_entries format=duration -of csv=p=0 "$audio" 2>/dev/null | cut -d. -f1)"
-if (( ${dur:-0} < ${MEETING_MIN_SECONDS:-120} )); then
+dur="$(ffprobe -v error -show_entries format=duration -of csv=p=0 "$audio" 2>"${audio%.*}.log")" ||
+  dur=""
+dur="${dur%%.*}"
+if ! [[ "$dur" =~ ^[0-9]+$ ]]; then
+  notify-send -u critical -a "Meeting" "Can't read the recording" "Audio kept. See ${audio%.*}.log"
+  exit 1
+fi
+if (( dur < ${MEETING_MIN_SECONDS:-120} )); then
   rm -f "$audio" "${audio%.*}.meta"
-  notify-send -a "Meeting" "Recording discarded" "Only ${dur:-0}s long (minimum ${MEETING_MIN_SECONDS:-120}s)."
+  notify-send -a "Meeting" "Recording discarded" "Only ${dur}s long (minimum ${MEETING_MIN_SECONDS:-120}s)."
   exit 0
 fi
 
